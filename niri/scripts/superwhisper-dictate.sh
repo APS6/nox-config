@@ -9,7 +9,7 @@ DICT_SRC_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/dictation_source"
 if [ "${1:-}" = "paste-last" ]; then
     LAST_TEXT=$(superwhisper history list --limit 1 2>/dev/null | jq -r '.items[0].metadata.result // empty' 2>/dev/null || true)
     if [ -n "$LAST_TEXT" ]; then
-        wl-copy "$LAST_TEXT"
+        wl-copy -- "$LAST_TEXT"
         wtype -M ctrl v -m ctrl
     fi
     exit 0
@@ -213,6 +213,7 @@ if [ "$PHASE" = "recording" ]; then
         resume_mpris "$BT_CARD"
     fi
 else
+    TARGET_MIC=""
     if [ "$USING_PHONE_MIC" -eq 0 ]; then
         pause_mpris
 
@@ -235,8 +236,20 @@ else
                 done
                 sleep 0.1
             fi
+            TARGET_MIC=$(pactl list sources short 2>/dev/null | awk 'tolower($2) ~ /bluez_input/ {print $2; exit}')
+        fi
+
+        if [ -z "$TARGET_MIC" ]; then
+            TARGET_MIC=$(pactl list sources short 2>/dev/null | awk '$2 ~ /^alsa_input\./ && $2 ~ /Mic1/ {print $2; exit}')
         fi
     fi
 
-    superwhisper start >/dev/null 2>&1 || superwhisper record >/dev/null 2>&1 || true
+    if [ -n "$TARGET_MIC" ]; then
+        superwhisper start --device "$TARGET_MIC" >/dev/null 2>&1 \
+            || superwhisper start >/dev/null 2>&1 \
+            || superwhisper record >/dev/null 2>&1 \
+            || true
+    else
+        superwhisper start >/dev/null 2>&1 || superwhisper record >/dev/null 2>&1 || true
+    fi
 fi

@@ -158,6 +158,6 @@ binds {
     F9                                  hotkey-overlay-title="Hex Annotate Screen" { spawn-sh "~/.config/niri/scripts/hex-annotate.sh"; }
 
     // ─── Superwhisper Voice Dictation ───
-    Alt+Space                           hotkey-overlay-title="Superwhisper Voice Dictation" { spawn-sh "~/.config/niri/scripts/superwhisper-dictate.sh"; }
-    Ctrl+Alt+Space                      hotkey-overlay-title="Superwhisper Paste Last Dictation" { spawn-sh "~/.config/niri/scripts/superwhisper-dictate.sh paste-last"; }
+    Alt+Space                           repeat=false hotkey-overlay-title="Superwhisper Voice Dictation" { spawn-sh "~/.config/niri/scripts/superwhisper-dictate.sh"; }
+    Ctrl+Alt+Space                      repeat=false hotkey-overlay-title="Superwhisper Paste Last Dictation" { spawn-sh "~/.config/niri/scripts/superwhisper-dictate.sh paste-last"; }
 }

@@ -1,4 +1,8 @@
 include "./cfg/autostart.kdl"
+// Include Superwhisper's auto-managed shortcuts BEFORE keybinds.kdl so
+// ~/.config/niri/cfg/keybinds.kdl (superwhisper-dictate.sh) overrides Alt+Space
+// instead of being shadowed by superwhisper.kdl (which bypasses MPRIS pause & BT HFP).
+include optional=true "superwhisper.kdl" // superwhisper: managed shortcuts
 include "./cfg/keybinds.kdl"
 include "./cfg/input.kdl"
 include "./cfg/display.kdl"
@@ -7,6 +11,3 @@ include "./cfg/rules.kdl"
 include "./cfg/misc.kdl"
 
 include "./noctalia.kdl"
-
-// Superwhisper's dictation shortcuts. Change them in Superwhisper's settings.
-include optional=true "superwhisper.kdl" // superwhisper: managed shortcuts

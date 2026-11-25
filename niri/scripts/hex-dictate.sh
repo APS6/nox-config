@@ -91,20 +91,21 @@ pause_mpris() {
 
 resume_mpris() {
     local bt_card="$1"
-    [ -f "$STATE_FILE" ] || return 0
+    local state_file="${2:-$STATE_FILE}"
+    [ -f "$state_file" ] || return 0
 
     # Ignore stale state files older than 30 minutes
     local now mtime
     now=$(date +%s)
-    mtime=$(stat -c %Y "$STATE_FILE" 2>/dev/null || echo 0)
+    mtime=$(stat -c %Y "$state_file" 2>/dev/null || echo 0)
     if [ $(( now - mtime )) -gt 1800 ]; then
-        rm -f "$STATE_FILE"
+        rm -f "$state_file"
         return 0
     fi
 
     local players
-    players=$(cat "$STATE_FILE")
-    rm -f "$STATE_FILE"
+    players=$(cat "$state_file")
+    rm -f "$state_file"
     [ -n "$players" ] || return 0
 
     (
@@ -174,15 +175,17 @@ if check_phone_mic_or_heal; then
 fi
 
 # Handle Cancel
+SW_STATE_FILE="${XDG_RUNTIME_DIR:-/tmp}/superwhisper_mpris_was_playing"
 if [ "${1:-}" = "cancel" ]; then
     hex dictation cancel >/dev/null 2>&1 || true
     superwhisper cancel >/dev/null 2>&1 || true
     sleep 0.2
     if [ "$USING_PHONE_MIC" -eq 0 ]; then
         set_bt_a2dp "$BT_CARD"
-        resume_mpris "$BT_CARD"
+        resume_mpris "$BT_CARD" "$STATE_FILE"
+        resume_mpris "$BT_CARD" "$SW_STATE_FILE"
     else
-        rm -f "$STATE_FILE"
+        rm -f "$STATE_FILE" "$SW_STATE_FILE"
     fi
     exit 0
 fi
