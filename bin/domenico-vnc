@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+
+HOST="100.94.254.112"
+PORT="5900"
+PROFILE="${XDG_DATA_HOME:-$HOME/.local/share}/remmina/domenico.remmina"
+
+if [[ ! -r "$PROFILE" ]]; then
+    msg="Missing Remmina VNC profile: $PROFILE"
+    command -v notify-send >/dev/null 2>&1 && notify-send -u critical "Domenico VNC" "$msg" || true
+    echo "$msg" >&2
+    exit 1
+fi
+
+# Verify Tailscale reachability to domenico's x0vncserver before opening viewer
+if ! timeout 2 bash -c "</dev/tcp/$HOST/$PORT" 2>/dev/null; then
+    msg="Cannot reach domenico VNC ($HOST:$PORT). Check Tailscale connection and x0vnc.service."
+    command -v notify-send >/dev/null 2>&1 && notify-send -u critical "Domenico VNC" "$msg" || true
+    echo "$msg" >&2
+    exit 1
+fi
+
+exec remmina --no-tray-icon --disable-toolbar --enable-extra-hardening -c "$PROFILE" "$@"

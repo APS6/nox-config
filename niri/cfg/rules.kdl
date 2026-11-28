@@ -25,6 +25,7 @@
         match app-id=r#"^brave-music\.youtube\.com"#
         match app-id=r#"^dev\.zed\.Zed$"#
         match app-id=r#"^zed$"#
+        match app-id=r#"^org\.remmina\.Remmina$"#
         open-maximized true
     }
 

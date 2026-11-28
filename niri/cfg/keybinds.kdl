@@ -37,7 +37,7 @@ binds {
     XF86MonBrightnessDown               allow-when-locked=true { spawn-sh "noctalia msg brightness-down"; }
 
     // ─── Window Movement and Focus ───
-    MOD+W                               { close-window; }
+    MOD+W                               allow-inhibiting=false { close-window; }
 
     MOD+LEFT                            { focus-column-left; }
     MOD+H                               { focus-column-left; }
