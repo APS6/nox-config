@@ -1,0 +1,28 @@
+[general]
+# Enable early exit after saving/copying
+early-exit = true
+
+# Auto-generate screenshot filenames
+output-filename = "~/Pictures/Screenshots/screenshot-%Y-%m-%d-%H%M%S.png"
+
+# Clipboard command
+copy-command = "wl-copy"
+
+# Initial tool on startup
+initial-tool = "brush"
+annotation-size-factor = 1.0
+close-on-esc = true
+
+[keybinds]
+pointer = "v"
+crop = "x"
+brush = "z"
+line = "s"
+arrow = "a"
+rectangle = "r"
+ellipse = "e"
+text = "t"
+marker = "c"
+blur = "b"
+highlight = "w"
+spotlight = "g"

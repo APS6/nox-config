@@ -127,14 +127,17 @@ binds {
     MOD+SHIFT+SPACE                     allow-when-locked=true { spawn-sh "noctalia msg bar-toggle"; }
 
     // ─── Screenshots ───
-    // click-drag region (already works)
-    PRINT                               { spawn-sh "grim -g \"$(slurp)\" - | satty --filename -"; }
+    // click-drag region
+    PRINT                               { spawn-sh "~/.config/niri/scripts/screenshot.sh region"; }
 
     // focused window (instant, no mouse needed)
-    SHIFT+PRINT                         { spawn-sh "~/.config/niri/scripts/alt-print.sh"; }
+    SHIFT+PRINT                         { spawn-sh "~/.config/niri/scripts/screenshot.sh window"; }
 
     // click a monitor/output
-    CTRL+PRINT                          { spawn-sh "grim -g \"$(slurp -o)\" - | satty --filename -"; }
+    CTRL+PRINT                          { spawn-sh "~/.config/niri/scripts/screenshot.sh output"; }
+
+    // scrolling screenshot capture
+    ALT+PRINT                           { spawn-sh "~/.config/niri/scripts/screenshot.sh scroll"; }
 
     // screen mirroring
     Mod+P repeat=false { spawn-sh "wl-mirror $(niri msg --json focused-output | jq -r .name)"; }

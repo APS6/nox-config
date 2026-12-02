@@ -45,8 +45,8 @@
 !opencode/
 !opencode/**
 
-!satty
-!satty/config.toml
+!tensaku
+!tensaku/config.toml
 
 !bin/
 !bin/**
