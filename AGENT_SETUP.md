@@ -73,6 +73,14 @@ Before an agent can reconstruct the setup, the user must provide:
 4. Noctalia plugin is installed at `~/.config/noctalia/my-plugins/overhead-rig/`.
 5. Niri floating window rules are configured in `~/.config/niri/cfg/rules.kdl`.
 
+### G. Logitech Signature M650 L Side-Button Remap
+1. Kernel `hid-logitech-hidpp` (`046d:b02a` over Bluetooth) emits `BTN_BACK`/`BTN_FORWARD` instead of standard `BTN_SIDE`/`BTN_EXTRA`.
+2. `~/.config/bin/m650-remap.c` grabs the physical mouse and creates a virtual `uinput` device remapping `BTN_BACK` -> `BTN_SIDE` and `BTN_FORWARD` -> `BTN_EXTRA` (requires `input` group + `/dev/uinput` `uaccess`).
+3. Enable the user service (its `ExecStartPre` builds `~/.local/bin/m650-remap` if missing):
+   ```bash
+   systemctl --user enable --now m650-remap.service
+   ```
+
 ---
 
 ## 🖥️ 2. Server Reconstruction (Domenico - Fedora)

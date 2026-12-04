@@ -1,0 +1,14 @@
+[Unit]
+Description=Remap Logitech Signature M650 L BTN_BACK/BTN_FORWARD to BTN_SIDE/BTN_EXTRA
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'test -x %h/.local/bin/m650-remap || gcc -O2 -Wall -Wextra -Werror %h/.config/bin/m650-remap.c -o %h/.local/bin/m650-remap'
+ExecStart=%h/.local/bin/m650-remap
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
