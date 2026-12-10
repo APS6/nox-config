@@ -39,28 +39,34 @@ set_bt_hfp() {
         || true
 }
 
-# Verify phone mic is ACTUALLY live (prevents split-brain if phone-rig-mic died/unplugged)
+# Verify phone mic is ACTUALLY live (supports manual PipeWire source switches & heals split-brain)
 check_phone_mic_or_heal() {
-    local dict_src
+    local default_src dict_src
+    default_src=$(pactl get-default-source 2>/dev/null || true)
     dict_src=$(cat "$DICT_SRC_FILE" 2>/dev/null || echo "headphones")
-    if [ "$dict_src" != "phone" ]; then
-        return 1
-    fi
 
-    if systemctl --user is-active --quiet phone-rig-mic \
-        && pactl list sources short 2>/dev/null | awk '{print $2}' | grep -qx "OverheadPhoneMic" \
-        && [ "$(pactl get-default-source 2>/dev/null || true)" = "OverheadPhoneMic" ]; then
+    if [ "$default_src" = "OverheadPhoneMic" ] \
+        && systemctl --user is-active --quiet phone-rig-mic \
+        && pactl list sources short 2>/dev/null | awk '{print $2}' | grep -qx "OverheadPhoneMic"; then
+        [ "$dict_src" = "phone" ] || echo "phone" > "$DICT_SRC_FILE" 2>/dev/null || true
         return 0
     fi
 
-    # Split-brain detected: phone mic configured but not running. Auto-heal to headphones/fallback!
-    local fallback_mic
-    fallback_mic=$(pactl list sources short 2>/dev/null | awk 'tolower($2) ~ /bluez_input/ {print $2; exit}')
-    if [ -z "$fallback_mic" ]; then
-        fallback_mic=$(pactl list sources short 2>/dev/null | awk '$2 ~ /^alsa_input\./ && $2 ~ /Mic1/ {print $2; exit}')
+    if [ "$dict_src" != "phone" ] && [ "$default_src" != "OverheadPhoneMic" ]; then
+        return 1
     fi
-    if [ -n "$fallback_mic" ]; then
-        pactl set-default-source "$fallback_mic" 2>/dev/null || true
+
+    # Split-brain detected (e.g. phone-rig-mic died, or user manually switched default source away from OverheadPhoneMic).
+    systemctl --user stop phone-rig-mic 2>/dev/null || true
+    if [ "$default_src" = "OverheadPhoneMic" ] || [ -z "$default_src" ]; then
+        local fallback_mic
+        fallback_mic=$(pactl list sources short 2>/dev/null | awk 'tolower($2) ~ /bluez_input/ {print $2; exit}')
+        if [ -z "$fallback_mic" ]; then
+            fallback_mic=$(pactl list sources short 2>/dev/null | awk '$2 ~ /^alsa_input\./ && $2 ~ /Mic1/ {print $2; exit}')
+        fi
+        if [ -n "$fallback_mic" ]; then
+            pactl set-default-source "$fallback_mic" 2>/dev/null || true
+        fi
     fi
     echo "headphones" > "$DICT_SRC_FILE" 2>/dev/null || true
     return 1

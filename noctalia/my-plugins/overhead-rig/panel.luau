@@ -18,6 +18,7 @@ local state = {
 }
 
 local copyFeedback = false
+local micBusy = false
 
 local function compactCard(props)
   local isRunning = props.active or false
@@ -202,7 +203,7 @@ local function renderUI()
         onClick = function()
           noctalia.runAsync("/home/aps/.local/bin/phone-rig connect", function()
             refreshStatus()
-          end)
+          end, 20000)
         end,
       }),
     }))
@@ -215,15 +216,19 @@ local function renderUI()
       compactCard({
         glyph = "microphone",
         iconColor = state.phone_mic and "#fab387" or "#a6adc8",
-        title = state.phone_mic and "Phone Mic ON" or "Headphones Mic",
-        subtitle = state.phone_mic and "No music pauses" or "Standard input",
+        title = micBusy and "Switching Mic..." or (state.phone_mic and "Phone Mic ON" or "Phone Mic OFF"),
+        subtitle = micBusy and "Updating PipeWire" or (state.phone_mic and "No music pauses" or "Using Headphones Mic"),
         active = state.phone_mic,
         activeFill = "#38231a",
         activeBorder = "#fab387",
         onClick = function()
+          if micBusy then return end
+          micBusy = true
+          renderUI()
           noctalia.runAsync("/home/aps/.local/bin/phone-rig mic", function()
+            micBusy = false
             refreshStatus()
-          end)
+          end, 20000)
         end,
       }),
       compactCard({
@@ -237,7 +242,7 @@ local function renderUI()
         onClick = function()
           noctalia.runAsync("/home/aps/.local/bin/phone-rig cam", function()
             refreshStatus()
-          end)
+          end, 20000)
         end,
       }),
     }),
@@ -255,7 +260,7 @@ local function renderUI()
         onClick = function()
           noctalia.runAsync("/home/aps/.local/bin/phone-rig record", function()
             refreshStatus()
-          end)
+          end, 20000)
         end,
       }),
       compactCard({
@@ -269,7 +274,7 @@ local function renderUI()
         onClick = function()
           noctalia.runAsync("/home/aps/.local/bin/phone-rig voice", function()
             refreshStatus()
-          end)
+          end, 20000)
         end,
       }),
     }),
@@ -287,7 +292,7 @@ local function renderUI()
         onClick = function()
           noctalia.runAsync("/home/aps/.local/bin/phone-rig webcam", function()
             refreshStatus()
-          end)
+          end, 20000)
         end,
       }),
       compactCard({
@@ -314,7 +319,7 @@ local function renderUI()
         onClick = function()
           noctalia.runAsync("/home/aps/.local/bin/phone-rig torch", function()
             refreshStatus()
-          end)
+          end, 20000)
         end,
       }),
       compactCard({
@@ -325,7 +330,7 @@ local function renderUI()
         onClick = function()
           noctalia.runAsync("/home/aps/.local/bin/phone-rig fix-audio", function()
             refreshStatus()
-          end)
+          end, 20000)
         end,
       }),
     }),
@@ -340,7 +345,7 @@ local function renderUI()
         onClick = function()
           noctalia.runAsync("/home/aps/.local/bin/phone-rig scan", function()
             refreshStatus()
-          end)
+          end, 20000)
         end,
       }),
     }),
