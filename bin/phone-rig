@@ -1,0 +1,1005 @@
+#!/usr/bin/env bash
+#
+# phone-rig: Robust controller for overhead Samsung desk phone
+#
+# Features:
+# - Live 1080p right-side-up (180° inverted) viewfinder (normal tiled window)
+# - Interactive bottom-docked HUD for multi-page notebook scanning & photo capture
+# - Auto-cropping using luminance profiling and 1.30 gamma (matching ~/learning)
+# - Conflict-free torch control (native scrcpy shortcut when cam active, quick settings when idle)
+# - Seamless dictation mic switching (Phone Mic prevents music pauses & avoids BT codec degradation)
+# - Virtual webcam streaming to /dev/video9 (headless, WirePlumber enumerated for Google Meet/Zoom)
+# - One-click connection recovery (USB / Wi-Fi) and error logging
+#
+
+set -uo pipefail
+
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
+export DISPLAY="${DISPLAY:-:0}"
+export HOME="/home/aps"
+USER_HOME="/home/aps"
+
+STATE_DIR="/tmp/phone-rig-aps"
+mkdir -p "$STATE_DIR"
+
+FILE_TORCH="$STATE_DIR/torch_state"
+FILE_REC_NAME="$STATE_DIR/current_recording.txt"
+FILE_VOICE_NAME="$STATE_DIR/current_voice.txt"
+FILE_LAST_ERR="$STATE_DIR/last_error.txt"
+FILE_DICT_SRC="/home/aps/.config/dictation_source"
+
+ADB_SERIAL=""
+ADB_CONN_TYPE="None"
+ADB_STATE="disconnected"
+
+log_error() {
+    local msg="$1"
+    echo "$msg" >&2
+    printf '%s\n' "$msg" > "$FILE_LAST_ERR"
+}
+
+clear_error() {
+    rm -f "$FILE_LAST_ERR"
+}
+
+# Detect ADB phone state strictly:
+# Only "$2 == device" counts as connected; unauthorized/offline are surfaced explicitly.
+detect_adb_device() {
+    ADB_SERIAL=""
+    ADB_CONN_TYPE="None"
+    ADB_STATE="disconnected"
+
+    local raw
+    raw=$(timeout 3 adb devices -l 2>/dev/null || true)
+    [ -n "$raw" ] || return 0
+
+    local serial
+    # 1. Authorized USB device
+    serial=$(printf '%s\n' "$raw" | awk 'NR>1 && $2=="device" && $0 ~ /usb:/ {print $1; exit}')
+    if [ -n "$serial" ]; then
+        ADB_SERIAL="$serial"
+        ADB_CONN_TYPE="USB"
+        ADB_STATE="connected"
+        return 0
+    fi
+
+    # 2. Authorized Wi-Fi (:5555) device
+    serial=$(printf '%s\n' "$raw" | awk 'NR>1 && $2=="device" && $1 ~ /:5555$/ {print $1; exit}')
+    if [ -n "$serial" ]; then
+        ADB_SERIAL="$serial"
+        ADB_CONN_TYPE="Wi-Fi"
+        ADB_STATE="connected"
+        return 0
+    fi
+
+    # 3. Any other authorized device
+    serial=$(printf '%s\n' "$raw" | awk 'NR>1 && $2=="device" {print $1; exit}')
+    if [ -n "$serial" ]; then
+        ADB_SERIAL="$serial"
+        ADB_CONN_TYPE="ADB"
+        ADB_STATE="connected"
+        return 0
+    fi
+
+    # 4. Present but unauthorized (most common failure mode!)
+    serial=$(printf '%s\n' "$raw" | awk 'NR>1 && $2=="unauthorized" {print $1; exit}')
+    if [ -n "$serial" ]; then
+        ADB_SERIAL="$serial"
+        if printf '%s\n' "$raw" | grep -F "$serial" | grep -q "usb:"; then
+            ADB_CONN_TYPE="USB"
+        else
+            ADB_CONN_TYPE="Wi-Fi"
+        fi
+        ADB_STATE="unauthorized"
+        return 0
+    fi
+
+    # 5. Present but offline
+    serial=$(printf '%s\n' "$raw" | awk 'NR>1 && $2=="offline" {print $1; exit}')
+    if [ -n "$serial" ]; then
+        ADB_SERIAL="$serial"
+        if printf '%s\n' "$raw" | grep -F "$serial" | grep -q "usb:"; then
+            ADB_CONN_TYPE="USB"
+        else
+            ADB_CONN_TYPE="Wi-Fi"
+        fi
+        ADB_STATE="offline"
+        return 0
+    fi
+}
+
+get_adb_target() {
+    detect_adb_device
+
+    if [ "$ADB_STATE" = "connected" ] && [ -n "$ADB_SERIAL" ]; then
+        # Keep phone awake and disable adaptive brightness (non-fatal, bounded timeout)
+        timeout 3 adb -s "$ADB_SERIAL" shell "settings put system screen_brightness_mode 0; settings put global stay_on_while_plugged_in 7; svc power stayon true" >/dev/null 2>&1 || true
+        echo "-s $ADB_SERIAL"
+        return 0
+    fi
+
+    if [ "$ADB_STATE" = "unauthorized" ]; then
+        log_error "Phone ($ADB_SERIAL) USB debugging is unauthorized. Unlock phone and tap 'Allow' on the RSA prompt."
+        return 1
+    elif [ "$ADB_STATE" = "offline" ]; then
+        log_error "Phone ($ADB_SERIAL) is offline. Replug USB cable or click Connect."
+        return 1
+    else
+        log_error "No phone found over USB or Wi-Fi (192.168.1.8:5555). Please connect cable or check Wi-Fi."
+        return 1
+    fi
+}
+
+set_bt_a2dp() {
+    local bt_card
+    bt_card=$(pactl list cards short 2>/dev/null | awk '/bluez_card/ {print $2; exit}')
+    if [ -n "$bt_card" ]; then
+        pactl set-card-profile "$bt_card" a2dp-sink 2>/dev/null \
+            || pactl set-card-profile "$bt_card" a2dp-sink-sbc_xq 2>/dev/null \
+            || pactl set-card-profile "$bt_card" a2dp-sink-sbc 2>/dev/null \
+            || true
+    fi
+}
+
+get_preferred_fallback_mic() {
+    local bt_mic
+    bt_mic=$(pactl list sources short 2>/dev/null | awk 'tolower($2) ~ /bluez_input/ {print $2; exit}')
+    if [ -n "$bt_mic" ]; then
+        echo "$bt_mic"
+        return 0
+    fi
+
+    local alsa_mic
+    alsa_mic=$(pactl list sources short 2>/dev/null | awk '$2 ~ /^alsa_input\./ && $2 ~ /Mic1/ {print $2; exit}')
+    if [ -n "$alsa_mic" ]; then
+        echo "$alsa_mic"
+        return 0
+    fi
+
+    alsa_mic=$(pactl list sources short 2>/dev/null | awk '$2 ~ /^alsa_input\./ {print $2; exit}')
+    echo "${alsa_mic:-alsa_input.pci-0000_64_00.6.HiFi__Mic1__source}"
+}
+
+restore_headphones_mic() {
+    systemctl --user stop phone-rig-mic 2>/dev/null || true
+    systemctl --user reset-failed phone-rig-mic 2>/dev/null || true
+
+    local preferred_mic
+    preferred_mic=$(get_preferred_fallback_mic)
+    pactl set-default-source "$preferred_mic" 2>/dev/null || true
+
+    # Unload virtual phone mic modules so dead OverheadPhoneMic doesn't linger in PipeWire/Noctalia
+    for mod in $(pactl list modules short 2>/dev/null | grep -E 'OverheadPhoneMic|PhoneMicSink' | sort -rn | awk '{print $1}'); do
+        pactl unload-module "$mod" 2>/dev/null || true
+    done
+
+    # Keep Hex's built-in pause disabled so hex-dictate.sh is the single coordinator
+    # for MPRIS pause/resume + Bluetooth HFP<->A2DP switching (prevents double-pause races).
+    HOME=/home/aps hex settings set recording_audio_behavior do_nothing >/dev/null 2>&1 || true
+    HOME=/home/aps hex settings set pause_browser_media false >/dev/null 2>&1 || true
+    HOME=/home/aps /home/aps/.local/bin/superwhisper audio select "$preferred_mic" >/dev/null 2>&1 || true
+
+    set_bt_a2dp
+    echo "headphones" > "$FILE_DICT_SRC"
+    echo "$preferred_mic"
+}
+
+cmd_connect() {
+    echo "Attempting to connect to Overhead Desk Phone..."
+    clear_error
+
+    detect_adb_device
+    if [ "$ADB_STATE" = "connected" ]; then
+        echo "Found authorized phone via $ADB_CONN_TYPE: $ADB_SERIAL"
+        timeout 3 adb -s "$ADB_SERIAL" shell "svc power stayon true" >/dev/null 2>&1 || true
+        notify-send -i phone "Overhead Rig" "Connected via $ADB_CONN_TYPE ($ADB_SERIAL)!" 2>/dev/null || true
+        clear_error
+        return 0
+    fi
+
+    if [ "$ADB_STATE" = "offline" ]; then
+        timeout 3 adb reconnect offline >/dev/null 2>&1 || true
+        sleep 0.5
+        detect_adb_device
+        if [ "$ADB_STATE" = "connected" ]; then
+            notify-send -i phone "Overhead Rig" "Reconnected via $ADB_CONN_TYPE ($ADB_SERIAL)!" 2>/dev/null || true
+            clear_error
+            return 0
+        fi
+    fi
+
+    local was_unauth=0
+    [ "$ADB_STATE" = "unauthorized" ] && was_unauth=1
+
+    # Try Wi-Fi fallback
+    echo "Connecting via Wi-Fi (192.168.1.8:5555)..."
+    local res
+    res=$(timeout 4 adb connect 192.168.1.8:5555 2>&1 || true)
+    sleep 0.5
+
+    detect_adb_device
+    if [ "$ADB_STATE" = "connected" ]; then
+        echo "Connected via $ADB_CONN_TYPE: $ADB_SERIAL"
+        timeout 3 adb -s "$ADB_SERIAL" shell "svc power stayon true" >/dev/null 2>&1 || true
+        notify-send -i network-wireless "Overhead Rig" "Connected via $ADB_CONN_TYPE ($ADB_SERIAL)!" 2>/dev/null || true
+        clear_error
+        return 0
+    fi
+
+    if [ "$was_unauth" -eq 1 ] || [ "$ADB_STATE" = "unauthorized" ]; then
+        log_error "Phone ($ADB_SERIAL) USB debugging is unauthorized. Unlock phone and tap 'Allow' on the RSA prompt."
+        notify-send -u critical -i dialog-warning "Overhead Rig: Unauthorized" "Unlock the phone and tap 'Allow' on the USB debugging popup." 2>/dev/null || true
+        return 1
+    fi
+
+    log_error "Failed to connect to phone. Neither USB device nor Wi-Fi (192.168.1.8:5555) reachable: $res"
+    notify-send -u critical -i dialog-error "Overhead Rig" "Connection Failed:\nNeither USB nor Wi-Fi reachable" 2>/dev/null || true
+    return 1
+}
+
+cmd_cam() {
+    local with_hud=1
+    if [ "${1:-}" = "--no-hud" ]; then
+        with_hud=0
+        shift
+    fi
+
+    if systemctl --user is-active --quiet phone-rig-cam; then
+        echo "Stopping active camera preview..."
+        systemctl --user stop phone-rig-cam
+        systemctl --user stop phone-rig-hud 2>/dev/null || true
+        rm -f "$FILE_TORCH"
+        notify-send -i video-x-generic "Overhead Rig" "Desk Camera closed" 2>/dev/null || true
+        return 0
+    fi
+
+    # Close video recording or webcam if running to free Camera2 lock
+    systemctl --user stop phone-rig-record 2>/dev/null || true
+    systemctl --user stop phone-rig-webcam 2>/dev/null || true
+    sleep 0.3
+
+    local target
+    if ! target=$(get_adb_target); then
+        return 1
+    fi
+    clear_error
+
+    local torch_flag=""
+    local zoom_flag=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --torch|-t)
+                torch_flag="--camera-torch"
+                shift
+                ;;
+            --zoom|-z)
+                zoom_flag="--camera-zoom=$2"
+                shift 2
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    local sink_flag=()
+    if [ -e "/dev/video9" ]; then
+        sink_flag=("--v4l2-sink=/dev/video9")
+    fi
+
+    echo "Launching Overhead Camera Preview ($target) with 180° orientation..."
+    notify-send -i camera-video "Overhead Rig" "Opening Desk Camera..." 2>/dev/null || true
+
+    systemctl --user reset-failed phone-rig-cam 2>/dev/null || true
+    systemd-run --user --unit=phone-rig-cam env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        scrcpy $target \
+        --video-source=camera \
+        --no-audio \
+        --camera-size=2560x1440 \
+        --camera-fps=30 \
+        --capture-orientation=180 \
+        "${sink_flag[@]}" \
+        --window-title="Overhead Desk Cam" \
+        $torch_flag $zoom_flag "$@" >/dev/null 2>&1
+
+    if [ "$with_hud" -eq 1 ]; then
+        (
+            sleep 0.8
+            systemctl --user reset-failed phone-rig-hud 2>/dev/null || true
+            systemd-run --user --unit=phone-rig-hud env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DISPLAY="$DISPLAY" \
+                /home/aps/.local/bin/phone-scanner-hud --mode=cam >/dev/null 2>&1
+        ) & disown
+    fi
+}
+
+get_torch_status() {
+    local target="$1"
+    local line
+    line=$(adb $target shell "dumpsys media.camera" 2>/dev/null | grep -E "Torch for camera|Torch strength for camera" | head -n 1 || true)
+    if [[ "$line" =~ "turned off" ]]; then
+        echo "off"
+    elif [[ "$line" =~ "strength" || "$line" =~ "turned on" ]]; then
+        echo "on"
+    else
+        echo "off"
+    fi
+}
+
+cmd_torch() {
+    local requested="${1:-toggle}"
+    local target
+    if ! target=$(get_adb_target); then
+        return 1
+    fi
+
+    # Determine desired target state
+    local cur_state="off"
+    [ -f "$FILE_TORCH" ] && cur_state=$(cat "$FILE_TORCH")
+    local desired=""
+    if [ "$requested" = "on" ]; then
+        desired="on"
+    elif [ "$requested" = "off" ]; then
+        desired="off"
+    else
+        [ "$cur_state" = "on" ] && desired="off" || desired="on"
+    fi
+
+    # If camera preview or video recording is active, do NOT tap Samsung Quick Settings (which crashes scrcpy).
+    # Instead, send native scrcpy Alt+t / Shift+Alt+t shortcut to toggle torch smoothly via Camera2!
+    if systemctl --user is-active --quiet phone-rig-cam || systemctl --user is-active --quiet phone-rig-record; then
+        echo "Camera session active: toggling torch to $desired via scrcpy shortcut..."
+        local scrcpy_win
+        scrcpy_win=$(niri msg --json windows 2>/dev/null | jq -r '.[] | select(.app_id=="scrcpy" and (.title=="Overhead Desk Cam" or (.title // "" | contains("Recording")))) | .id' | head -n 1)
+
+        local current_focused
+        current_focused=$(niri msg --json windows 2>/dev/null | jq -r '.[] | select(.is_focused==true) | .id' | head -n 1)
+
+        if [ -n "$scrcpy_win" ]; then
+            niri msg action focus-window --id "$scrcpy_win" 2>/dev/null || true
+            sleep 0.08
+        fi
+
+        if [ "$desired" = "on" ]; then
+            wtype -P Alt_L -s 50 -k t -s 50 -p Alt_L 2>/dev/null || true
+            echo "on" > "$FILE_TORCH"
+            notify-send -i flashlight "Overhead Rig" "Flashlight turned ON" 2>/dev/null || true
+            echo "Flashlight is now ON"
+        else
+            wtype -P Shift_L -s 50 -P Alt_L -s 50 -k t -s 50 -p Alt_L -s 50 -p Shift_L 2>/dev/null || true
+            echo "off" > "$FILE_TORCH"
+            notify-send -i flashlight "Overhead Rig" "Flashlight turned OFF" 2>/dev/null || true
+            echo "Flashlight is now OFF"
+        fi
+
+        sleep 0.08
+        if [ -n "$current_focused" ] && [ "$current_focused" != "$scrcpy_win" ]; then
+            niri msg action focus-window --id "$current_focused" 2>/dev/null || true
+        fi
+        return 0
+    fi
+
+    # Camera not active: safely toggle via Samsung Quick Settings tile
+    echo "Camera idle: toggling phone flashlight via Quick Settings..."
+    adb $target shell "input keyevent 224; cmd statusbar expand-settings; sleep 0.45; input tap 272 1045; sleep 0.25; cmd statusbar collapse"
+
+    local current
+    current=$(get_torch_status "$target")
+    if [ "$current" = "on" ]; then
+        echo "on" > "$FILE_TORCH"
+        notify-send -i flashlight "Overhead Rig" "Flashlight turned ON" 2>/dev/null || true
+        echo "Flashlight is now ON"
+    else
+        echo "off" > "$FILE_TORCH"
+        notify-send -i flashlight "Overhead Rig" "Flashlight turned OFF" 2>/dev/null || true
+        echo "Flashlight is now OFF"
+    fi
+}
+
+cmd_record() {
+    local action="${1:-toggle}"
+
+    if [ "$action" = "toggle" ]; then
+        if systemctl --user is-active --quiet phone-rig-record; then
+            action="stop"
+        else
+            action="start"
+        fi
+    fi
+
+    if [ "$action" = "start" ]; then
+        systemctl --user stop phone-rig-cam 2>/dev/null || true
+        systemctl --user stop phone-rig-webcam 2>/dev/null || true
+        sleep 0.3
+
+        local target
+        if ! target=$(get_adb_target); then
+            return 1
+        fi
+        clear_error
+
+        local out_dir="$USER_HOME/Videos/desk_recordings"
+        mkdir -p "$out_dir"
+        local outfile="$out_dir/desk_$(date +%Y%m%d_%H%M%S).mp4"
+
+        echo "Starting desk recording (180° rotated): $outfile"
+        notify-send -i media-record "Overhead Rig" "🔴 Desk Recording Started\n(Close window or click button to save)" 2>/dev/null || true
+
+        echo "$outfile" > "$FILE_REC_NAME"
+        systemctl --user reset-failed phone-rig-record 2>/dev/null || true
+        systemd-run --user --unit=phone-rig-record env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            scrcpy $target \
+            --video-source=camera \
+            --no-audio \
+            --camera-size=2560x1440 \
+            --camera-fps=30 \
+            --capture-orientation=180 \
+            --record="$outfile" \
+            --window-title="🔴 Desk Recording (Close to Save)" \
+            >/dev/null 2>&1
+    elif [ "$action" = "stop" ]; then
+        if systemctl --user is-active --quiet phone-rig-record; then
+            systemctl --user stop phone-rig-record
+            local saved_file=""
+            [ -f "$FILE_REC_NAME" ] && saved_file=$(cat "$FILE_REC_NAME")
+            rm -f "$FILE_REC_NAME"
+            notify-send -i video-x-generic "Overhead Rig" "✅ Desk Recording Saved:\n$saved_file" 2>/dev/null || true
+            echo "Recording saved: $saved_file"
+        else
+            echo "No active video recording."
+        fi
+    fi
+}
+
+cmd_voice() {
+    local action="${1:-toggle}"
+
+    if [ "$action" = "toggle" ]; then
+        if systemctl --user is-active --quiet phone-rig-voice; then
+            action="stop"
+        else
+            action="start"
+        fi
+    fi
+
+    if [ "$action" = "start" ]; then
+        local target
+        if ! target=$(get_adb_target); then
+            return 1
+        fi
+        clear_error
+
+        local out_dir="$USER_HOME/Audio"
+        mkdir -p "$out_dir"
+        local outfile="$out_dir/voice_memo_$(date +%Y%m%d_%H%M%S).m4a"
+
+        echo "Recording voice memo (Headless AAC): $outfile"
+        notify-send -i audio-input-microphone "Overhead Rig" "🎙️ Voice Recording Started (Headless)..." 2>/dev/null || true
+
+        echo "$outfile" > "$FILE_VOICE_NAME"
+        systemctl --user reset-failed phone-rig-voice 2>/dev/null || true
+        systemd-run --user --unit=phone-rig-voice \
+            scrcpy $target \
+            --no-video \
+            --no-window \
+            --audio-source=mic \
+            --audio-codec=aac \
+            --no-playback \
+            --record="$outfile" \
+            >/dev/null 2>&1
+    elif [ "$action" = "stop" ]; then
+        if systemctl --user is-active --quiet phone-rig-voice; then
+            systemctl --user stop phone-rig-voice
+            local saved_file=""
+            [ -f "$FILE_VOICE_NAME" ] && saved_file=$(cat "$FILE_VOICE_NAME")
+            rm -f "$FILE_VOICE_NAME"
+            notify-send -i audio-x-generic "Overhead Rig" "✅ Voice Memo Saved:\n$saved_file" 2>/dev/null || true
+            echo "Voice memo saved: $saved_file"
+        else
+            echo "No active voice recording."
+        fi
+    fi
+}
+
+cmd_photo() {
+    local target_dir="$USER_HOME/Pictures/Camera"
+    mkdir -p "$target_dir"
+    local ts
+    ts=$(date +%Y%m%d_%H%M%S)
+    local out_photo="$target_dir/photo_${ts}.png"
+
+    if systemctl --user is-active --quiet phone-rig-cam; then
+        # Use live frame grabber
+        python3 -c "
+import sys
+sys.path.insert(0, '/home/aps/.local/bin')
+from pathlib import Path
+from phone_scanner_hud import grab_current_frame, copy_to_clipboard, notify
+p = Path('$out_photo')
+if grab_current_frame(p):
+    copy_to_clipboard(p)
+    notify('Photo Saved', 'Saved to ' + p.name + ' & copied to clipboard!', 'camera-photo')
+    print('Photo saved:', p)
+else:
+    print('Failed to grab frame')
+    sys.exit(1)
+"
+    else
+        # Camera not open: launch camera with HUD so user can position and snap
+        cmd_cam
+    fi
+}
+
+cmd_scan() {
+    echo "Starting Interactive Notebook Scanner..."
+    notify-send -i camera-photo "Overhead Scanner" "Position notebook, press Space to snap page, Enter to finish PDF" 2>/dev/null || true
+
+    # Ensure camera preview is running so user can position the notebook!
+    if ! systemctl --user is-active --quiet phone-rig-cam; then
+        cmd_cam --no-hud
+        sleep 1.0
+    fi
+
+    # Launch HUD under systemd-run so Noctalia runAsync returns immediately and the HUD stays active!
+    systemctl --user reset-failed phone-rig-hud 2>/dev/null || true
+    systemd-run --user --unit=phone-rig-hud env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DISPLAY="$DISPLAY" \
+        /home/aps/.local/bin/phone-scanner-hud --mode=scan >/dev/null 2>&1
+}
+
+cmd_mic() {
+    exec 8>"$STATE_DIR/mic.lock"
+    flock -w 10 8 || true
+
+    local action="${1:-toggle}"
+    local current_src="headphones"
+    [ -f "$FILE_DICT_SRC" ] && current_src=$(cat "$FILE_DICT_SRC")
+    local default_src
+    default_src=$(pactl get-default-source 2>/dev/null || true)
+
+    if [ "$action" = "toggle" ]; then
+        if systemctl --user is-active --quiet phone-rig-mic && [ "$default_src" = "OverheadPhoneMic" ]; then
+            action="off"
+        else
+            action="on"
+        fi
+    fi
+
+    if [ "$action" = "on" ] || [ "$action" = "phone" ]; then
+        echo "Switching Dictation Microphone to Overhead Phone..."
+        clear_error
+
+        # 1. Verify an authorized ADB phone is reachable BEFORE touching PipeWire or state
+        #    (skip synchronous screen brightness adb shell here to keep switching fast)
+        detect_adb_device
+        local target=""
+        if [ "$ADB_STATE" = "connected" ] && [ -n "$ADB_SERIAL" ]; then
+            target="-s $ADB_SERIAL"
+            timeout 2 adb -s "$ADB_SERIAL" shell "svc power stayon true" >/dev/null 2>&1 &
+        else
+            if [ "$ADB_STATE" = "unauthorized" ]; then
+                log_error "Phone ($ADB_SERIAL) USB debugging is unauthorized. Unlock phone and tap 'Allow' on the RSA prompt."
+            elif [ "$ADB_STATE" = "offline" ]; then
+                log_error "Phone ($ADB_SERIAL) is offline. Replug USB cable or click Connect."
+            else
+                log_error "No phone found over USB or Wi-Fi (192.168.1.8:5555). Please connect cable or check Wi-Fi."
+            fi
+            local err_msg=""
+            [ -f "$FILE_LAST_ERR" ] && err_msg=$(cat "$FILE_LAST_ERR")
+            notify-send -u critical -i dialog-error "Overhead Phone Mic Failed" "${err_msg:-Phone not connected or unauthorized}" 2>/dev/null || true
+            return 1
+        fi
+
+        # 2. Ensure both PhoneMicSink (null-sink) and OverheadPhoneMic (remap-source) exist & are unmuted
+        if ! pactl list sinks short 2>/dev/null | awk '{print $2}' | grep -qx "PhoneMicSink"; then
+            pactl load-module module-null-sink sink_name=PhoneMicSink rate=48000 channels=2 sink_properties=device.description="Phone_Microphone_Sink" >/dev/null 2>&1 || true
+        fi
+        if ! pactl list sources short 2>/dev/null | awk '{print $2}' | grep -qx "OverheadPhoneMic"; then
+            pactl load-module module-remap-source source_name=OverheadPhoneMic master=PhoneMicSink.monitor rate=48000 channels=2 source_properties=device.description="Overhead_Phone_Microphone" >/dev/null 2>&1 || true
+        fi
+
+        if ! pactl list sources short 2>/dev/null | awk '{print $2}' | grep -qx "OverheadPhoneMic"; then
+            log_error "Failed to create PipeWire virtual source 'OverheadPhoneMic'."
+            notify-send -u critical -i dialog-error "Overhead Phone Mic Failed" "Could not create PipeWire virtual mic." 2>/dev/null || true
+            return 1
+        fi
+
+        pactl set-sink-mute PhoneMicSink 0 2>/dev/null || true
+        pactl set-sink-volume PhoneMicSink 100% 2>/dev/null || true
+        pactl set-source-mute OverheadPhoneMic 0 2>/dev/null || true
+        pactl set-source-volume OverheadPhoneMic 100% 2>/dev/null || true
+
+        # 3. Reuse healthy running stream if already attached to PhoneMicSink; otherwise start it
+        local phone_sink_id
+        phone_sink_id=$(pactl list sinks short 2>/dev/null | awk '$2=="PhoneMicSink" {print $1; exit}')
+        local stream_ready=0
+        local startup_failed=0
+
+        if systemctl --user is-active --quiet phone-rig-mic \
+            && [ -n "$phone_sink_id" ] \
+            && pactl list sink-inputs short 2>/dev/null | awk -v sid="$phone_sink_id" '$2==sid {found=1} END {exit !found}'; then
+            stream_ready=1
+        else
+            systemctl --user stop phone-rig-mic 2>/dev/null || true
+            systemctl --user reset-failed phone-rig-mic 2>/dev/null || true
+            # shellcheck disable=SC2086
+            systemd-run --user --unit=phone-rig-mic \
+                --property=Restart=on-failure \
+                --property=RestartSec=2 \
+                --property=StartLimitBurst=3 \
+                --property=StartLimitIntervalSec=30 \
+                env PIPEWIRE_NODE=PhoneMicSink PULSE_SINK=PhoneMicSink \
+                scrcpy $target \
+                --no-video \
+                --no-window \
+                --audio-source=mic \
+                --audio-codec=opus \
+                --audio-buffer=60 \
+                >/dev/null 2>&1
+
+            # 4. Verify scrcpy actually started and attached an audio stream to PhoneMicSink (up to 4s)
+            for _ in $(seq 1 20); do
+                sleep 0.2
+                local active_state restarts
+                active_state=$(systemctl --user show -p ActiveState --value phone-rig-mic 2>/dev/null || echo "failed")
+                restarts=$(systemctl --user show -p NRestarts --value phone-rig-mic 2>/dev/null || echo "0")
+
+                if [ "$active_state" = "failed" ] || [ "$active_state" = "inactive" ] || [ "${restarts:-0}" -gt 0 ]; then
+                    startup_failed=1
+                    break
+                fi
+
+                if [ -n "$phone_sink_id" ] && pactl list sink-inputs short 2>/dev/null | awk -v sid="$phone_sink_id" '$2==sid {found=1} END {exit !found}'; then
+                    stream_ready=1
+                    break
+                fi
+            done
+        fi
+
+        if [ "$startup_failed" -eq 1 ] || [ "$stream_ready" -ne 1 ]; then
+            local scrcpy_err
+            scrcpy_err=$(journalctl --user -u phone-rig-mic -n 15 --no-pager 2>/dev/null | grep -E "ERROR:" | head -n 1 | sed 's/.*ERROR:[[:space:]]*//' || true)
+            [ -z "$scrcpy_err" ] && scrcpy_err="scrcpy audio stream did not attach to PhoneMicSink (check USB connection/authorization)."
+
+            # Roll back cleanly so headphones dictation stays unbroken
+            restore_headphones_mic >/dev/null
+            log_error "Phone Mic failed: $scrcpy_err"
+            notify-send -u critical -i dialog-error "Overhead Phone Mic Failed" "$scrcpy_err\nKept Headphones Mic active." 2>/dev/null || true
+            return 1
+        fi
+
+        # 5. Stream verified live! Now switch PipeWire, Hex, and Superwhisper
+        pactl set-default-source OverheadPhoneMic 2>/dev/null || true
+        HOME=/home/aps hex settings set recording_audio_behavior do_nothing >/dev/null 2>&1 || true
+        HOME=/home/aps hex settings set pause_browser_media false >/dev/null 2>&1 || true
+        HOME=/home/aps /home/aps/.local/bin/superwhisper audio select OverheadPhoneMic >/dev/null 2>&1 || true
+
+        # 6. Keep Bluetooth on high-fidelity A2DP (music plays continuously in stereo AAC)
+        set_bt_a2dp
+
+        # 7. Save state
+        echo "phone" > "$FILE_DICT_SRC"
+        clear_error
+        notify-send -i audio-input-microphone "Dictation Mic: Overhead Phone" "Phone mic verified & active!\nMusic will NOT pause during dictation." 2>/dev/null || true
+        echo "Dictation mic: Overhead Phone (Verified Active)"
+    elif [ "$action" = "off" ] || [ "$action" = "headphones" ]; then
+        echo "Switching Dictation Microphone to Headphones..."
+        local preferred_mic
+        preferred_mic=$(restore_headphones_mic)
+        clear_error
+        notify-send -i audio-headphones "Dictation Mic: Headphones" "Headphones input active (music pauses & resumes during dictation)." 2>/dev/null || true
+        echo "Dictation mic: Headphones ($preferred_mic)"
+    fi
+}
+
+cmd_webcam() {
+    local action="${1:-toggle}"
+
+    if [ "$action" = "toggle" ]; then
+        if systemctl --user is-active --quiet phone-rig-webcam; then
+            action="off"
+        else
+            action="on"
+        fi
+    fi
+
+    if [ "$action" = "on" ]; then
+        local loopback_dev="/dev/video9"
+
+        if [ ! -e "$loopback_dev" ]; then
+            log_error "v4l2loopback device $loopback_dev not found. Run: sudo modprobe v4l2loopback devices=1 video_nr=9 card_label='Overhead Desk Cam' exclusive_caps=1"
+            notify-send -u critical -i camera-web "Webcam Mode" "Please load v4l2loopback on /dev/video9" 2>/dev/null || true
+            return 1
+        fi
+
+        # Close conflicting camera preview or recording
+        systemctl --user stop phone-rig-cam 2>/dev/null || true
+        systemctl --user stop phone-rig-record 2>/dev/null || true
+        sleep 0.3
+
+        local target
+        if ! target=$(get_adb_target); then
+            return 1
+        fi
+        clear_error
+
+        echo "Starting Virtual Webcam on $loopback_dev (Headless, 180° orientation, zero windows)..."
+        systemctl --user reset-failed phone-rig-webcam 2>/dev/null || true
+        systemd-run --user --unit=phone-rig-webcam \
+            scrcpy $target \
+            --video-source=camera \
+            --no-audio \
+            --camera-size=1920x1080 \
+            --camera-fps=30 \
+            --capture-orientation=180 \
+            --v4l2-sink="$loopback_dev" \
+            --no-window \
+            >/dev/null 2>&1
+
+        # Wait up to 3 seconds for scrcpy to attach and for /dev/video9 to advertise Video Capture
+        for _ in $(seq 1 30); do
+            if v4l2-ctl -d "$loopback_dev" -D 2>/dev/null | grep -q "Video Capture"; then
+                break
+            fi
+            sleep 0.1
+        done
+
+        notify-send -i camera-web "Webcam Active" "Overhead camera is live as 'Overhead Desk Cam' in Google Meet / Zoom!" 2>/dev/null || true
+        echo "Webcam live on $loopback_dev"
+    elif [ "$action" = "off" ]; then
+        systemctl --user stop phone-rig-webcam 2>/dev/null || true
+        notify-send -i camera-web "Webcam Stopped" "Overhead webcam stream closed." 2>/dev/null || true
+        echo "Webcam stopped."
+    fi
+}
+
+cmd_screen() {
+    local target
+    if ! target=$(get_adb_target); then
+        return 1
+    fi
+    clear_error
+
+    local model
+    model=$(adb $target shell getprop ro.product.model 2>/dev/null || echo "Phone")
+
+    echo "Opening phone screen mirror for $model ($target)..."
+    systemctl --user reset-failed phone-rig-screen 2>/dev/null || true
+    systemd-run --user --unit=phone-rig-screen env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        scrcpy $target -w --no-audio --window-title="$model Screen Mirror" "$@" >/dev/null 2>&1
+}
+
+cmd_fix_audio() {
+    echo "Restoring audio settings..."
+    systemctl --user stop phone-rig-mic 2>/dev/null || true
+    systemctl --user reset-failed phone-rig-mic 2>/dev/null || true
+    for mod in $(pactl list modules short 2>/dev/null | grep -E 'PhoneMic|OverheadPhoneMic' | awk '{print $1}'); do
+        pactl unload-module "$mod" 2>/dev/null || true
+    done
+
+    # 1. Recover Bluetooth Card to High-Fidelity A2DP AAC
+    local bt_card
+    bt_card=$(pactl list cards short 2>/dev/null | awk '/bluez_card/ {print $2; exit}')
+    if [ -n "$bt_card" ]; then
+        bluetoothctl connect B0:38:E2:68:29:25 >/dev/null 2>&1 || true
+        sleep 0.2
+        set_bt_a2dp
+    fi
+
+    # 2. Recover microphone (prefer headphones mic) & restore Hex/Superwhisper
+    local preferred_mic
+    preferred_mic=$(restore_headphones_mic)
+    systemctl --user restart hex.service 2>/dev/null || true
+    clear_error
+
+    notify-send -i audio-card "Audio Restored" "Bluetooth set to High Fidelity (A2DP AAC)\nDefault Mic: $preferred_mic\nDictation (Hex) restored." 2>/dev/null || true
+    echo "Audio & Hex dictation restored (Default Mic: $preferred_mic)."
+}
+
+cmd_error() {
+    if [ -f "$FILE_LAST_ERR" ]; then
+        cat "$FILE_LAST_ERR"
+    fi
+}
+
+cmd_status() {
+    local json=0
+    [ "${1:-}" = "--json" ] && json=1
+
+    detect_adb_device
+    local is_connected=false
+    local target="disconnected"
+    if [ "$ADB_STATE" = "connected" ] && [ -n "$ADB_SERIAL" ]; then
+        is_connected=true
+        target="-s $ADB_SERIAL"
+    elif [ -n "$ADB_SERIAL" ]; then
+        target="$ADB_SERIAL ($ADB_STATE)"
+    fi
+
+    # Read battery (with 30s cache for fast widget polling; never cache invalid/empty readings)
+    local batt_cache="$STATE_DIR/batt_cache"
+    local batt_lvl="N/A"
+    local batt_status="Unknown"
+    local is_charging=false
+    local now
+    now=$(date +%s)
+
+    if [ "$is_connected" = "true" ]; then
+        local cache_valid=0
+        if [ -f "$batt_cache" ] && [ $(( now - $(stat -c %Y "$batt_cache" 2>/dev/null || echo 0) )) -lt 30 ]; then
+            local c_lvl c_st c_chg
+            read -r c_lvl c_st c_chg < "$batt_cache" || true
+            if [[ "${c_lvl:-}" =~ ^[0-9]+%$ ]] && [ -n "${c_st:-}" ] && { [ "${c_chg:-}" = "true" ] || [ "${c_chg:-}" = "false" ]; }; then
+                batt_lvl="$c_lvl"
+                batt_status="$c_st"
+                is_charging="$c_chg"
+                cache_valid=1
+            fi
+        fi
+
+        if [ "$cache_valid" -eq 0 ]; then
+            local binfo
+            binfo=$(timeout 3 adb -s "$ADB_SERIAL" shell dumpsys battery 2>/dev/null | awk -F': ' '
+                $1 ~ /^[[:space:]]*level$/ {gsub(/[^0-9]/, "", $2); lvl=$2}
+                $1 ~ /^[[:space:]]*status$/ {gsub(/[^0-9]/, "", $2); st=$2}
+                /powered/ {if ($2 ~ /true/) pwr=1}
+                END {if (lvl != "") print lvl, (st != "" ? st : "0"), (pwr ? 1 : 0)}
+            ' || true)
+            if [ -n "$binfo" ]; then
+                local lvl="" st="" pwr="0"
+                read -r lvl st pwr <<< "$binfo"
+                if [[ "$lvl" =~ ^[0-9]+$ ]]; then
+                    batt_lvl="${lvl}%"
+                    if [ "$st" = "5" ]; then
+                        batt_status="Full"
+                        is_charging=true
+                    elif [ "$st" = "2" ] || [ "$pwr" = "1" ]; then
+                        batt_status="Charging"
+                        is_charging=true
+                    else
+                        batt_status="Discharging"
+                        is_charging=false
+                    fi
+                    echo "$batt_lvl $batt_status $is_charging" > "$batt_cache"
+                fi
+            fi
+        fi
+    else
+        rm -f "$batt_cache"
+    fi
+
+    # Activity states via systemd & state files
+    local cam_active=false
+    local rec_active=false
+    local voice_active=false
+    local torch_active=false
+    local mic_active=false
+    local webcam_active=false
+    local dict_src="headphones"
+
+    systemctl --user is-active --quiet phone-rig-cam && cam_active=true
+    systemctl --user is-active --quiet phone-rig-record && rec_active=true
+    systemctl --user is-active --quiet phone-rig-voice && voice_active=true
+    systemctl --user is-active --quiet phone-rig-mic && mic_active=true
+    systemctl --user is-active --quiet phone-rig-webcam && webcam_active=true
+    [ -f "$FILE_DICT_SRC" ] && dict_src=$(cat "$FILE_DICT_SRC")
+
+    local default_src=""
+    default_src=$(pactl get-default-source 2>/dev/null || true)
+
+    # Phone Mic is only truly active when both the stream service and PipeWire default source match
+    if [ "$mic_active" = "true" ] && [ "$default_src" = "OverheadPhoneMic" ]; then
+        dict_src="phone"
+    else
+        mic_active=false
+        dict_src="headphones"
+    fi
+
+    if [ "$is_connected" = "true" ]; then
+        [ -f "$FILE_TORCH" ] && [ "$(cat "$FILE_TORCH")" = "on" ] && torch_active=true
+    fi
+
+    local last_err=""
+    [ -f "$FILE_LAST_ERR" ] && last_err=$(tr '\n' ' ' < "$FILE_LAST_ERR" | sed 's/[[:space:]]*$//')
+
+    if [ "$json" -eq 1 ]; then
+        jq -n \
+            --argjson connected "$is_connected" \
+            --arg adb_state "$ADB_STATE" \
+            --arg connection "$ADB_CONN_TYPE" \
+            --arg battery "$batt_lvl" \
+            --arg battery_status "$batt_status" \
+            --argjson charging "$is_charging" \
+            --argjson camera "$cam_active" \
+            --argjson recording "$rec_active" \
+            --argjson voice "$voice_active" \
+            --argjson torch "$torch_active" \
+            --argjson phone_mic "$mic_active" \
+            --arg dictation_source "$dict_src" \
+            --argjson webcam "$webcam_active" \
+            --arg last_error "$last_err" \
+            '{
+                connected: $connected,
+                adb_state: $adb_state,
+                connection: $connection,
+                battery: $battery,
+                battery_status: $battery_status,
+                charging: $charging,
+                camera: $camera,
+                recording: $recording,
+                voice: $voice,
+                torch: $torch,
+                phone_mic: $phone_mic,
+                dictation_source: $dictation_source,
+                webcam: $webcam,
+                last_error: $last_error
+            }'
+    else
+        echo "Connection: $ADB_CONN_TYPE ($target) [state: $ADB_STATE]"
+        echo "Battery: $batt_lvl ($batt_status)"
+        echo "Camera: $( $cam_active && echo "Active" || echo "Idle" )"
+        echo "Recording: $( $rec_active && echo "Recording" || echo "Idle" )"
+        echo "Voice Memo: $( $voice_active && echo "Recording" || echo "Idle" )"
+        echo "Torch: $( $torch_active && echo "ON" || echo "OFF" )"
+        echo "Dictation Mic: $( $mic_active && echo "Active (Phone Mic)" || echo "Idle ($dict_src)" )"
+        echo "Webcam: $( $webcam_active && echo "Live" || echo "Off" )"
+        [ -n "$last_err" ] && echo "Last Error: $last_err"
+    fi
+}
+
+case "${1:-}" in
+    connect)
+        cmd_connect
+        ;;
+    cam|camera)
+        shift
+        cmd_cam "$@"
+        ;;
+    cam-torch)
+        shift
+        cmd_cam --torch "$@"
+        ;;
+    photo|snap)
+        cmd_photo
+        ;;
+    scan|scanner)
+        cmd_scan
+        ;;
+    torch|flashlight)
+        shift
+        cmd_torch "$@"
+        ;;
+    record|rec)
+        shift
+        cmd_record "$@"
+        ;;
+    voice|voice-record)
+        shift
+        cmd_voice "$@"
+        ;;
+    mic)
+        shift
+        cmd_mic "$@"
+        ;;
+    webcam)
+        shift
+        cmd_webcam "$@"
+        ;;
+    screen|mirror)
+        shift
+        cmd_screen "$@"
+        ;;
+    fix-audio)
+        cmd_fix_audio
+        ;;
+    error)
+        cmd_error
+        ;;
+    status)
+        shift
+        cmd_status "$@"
+        ;;
+    *)
+        echo "Usage: phone-rig {connect|cam|scan|record|voice|torch|mic|webcam|screen|fix-audio|error|status}"
+        exit 1
+        ;;
+esac
