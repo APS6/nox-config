@@ -574,7 +574,7 @@ cmd_mic() {
         local target=""
         if [ "$ADB_STATE" = "connected" ] && [ -n "$ADB_SERIAL" ]; then
             target="-s $ADB_SERIAL"
-            timeout 2 adb -s "$ADB_SERIAL" shell "svc power stayon true" >/dev/null 2>&1 &
+            timeout 2 adb -s "$ADB_SERIAL" shell "svc power stayon true" >/dev/null 2>&1 8>&- &
         else
             if [ "$ADB_STATE" = "unauthorized" ]; then
                 log_error "Phone ($ADB_SERIAL) USB debugging is unauthorized. Unlock phone and tap 'Allow' on the RSA prompt."
@@ -636,8 +636,8 @@ cmd_mic() {
                 --audio-buffer=60 \
                 >/dev/null 2>&1
 
-            # 4. Verify scrcpy actually started and attached an audio stream to PhoneMicSink (up to 4s)
-            for _ in $(seq 1 20); do
+            # 4. Verify scrcpy actually started and attached an audio stream to PhoneMicSink (up to 10s for cold Android wakeup)
+            for _ in $(seq 1 50); do
                 sleep 0.2
                 local active_state restarts
                 active_state=$(systemctl --user show -p ActiveState --value phone-rig-mic 2>/dev/null || echo "failed")
