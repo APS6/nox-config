@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""System tray indicator for the cloudflared systemd service."""
+
+import os
+import signal
+import subprocess
+import threading
+
+import dbus
+import dbus.mainloop.glib
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AyatanaAppIndicator3", "0.1")
+from gi.repository import AyatanaAppIndicator3, GLib, Gtk  # noqa: E402
+
+RUNTIME_DIR = os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "cloudflared-tray"
+)
+TOGGLE_CMD = os.path.expanduser("~/.local/bin/tunnel-toggle")
+
+CLOUD_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <path fill="{fill}" d="M6.5 19h11.2a4.3 4.3 0 0 0 .8-8.52A5.5 5.5 0 0 0 7.7 8.4a4.5 4.5 0 0 0-1.2 10.6z"/>
+  {badge}
+</svg>
+"""
+
+
+def write_icons() -> tuple[str, str]:
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    active_path = os.path.join(RUNTIME_DIR, "cloudflared-active.svg")
+    inactive_path = os.path.join(RUNTIME_DIR, "cloudflared-inactive.svg")
+
+    with open(active_path, "w", encoding="utf-8") as f:
+        f.write(
+            CLOUD_SVG.format(
+                fill="#f38020",
+                badge='<circle cx="19" cy="17.5" r="3.2" fill="#a6e3a1" stroke="#1e1e2e" stroke-width="1.2"/>',
+            )
+        )
+    with open(inactive_path, "w", encoding="utf-8") as f:
+        f.write(CLOUD_SVG.format(fill="#7f849c", badge=""))
+
+    return active_path, inactive_path
+
+
+def query_active() -> bool:
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "cloudflared"],
+            check=False,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+class CloudflaredTray:
+    def __init__(self) -> None:
+        self.active_icon, self.inactive_icon = write_icons()
+        self.is_active = query_active()
+        self.toggling = False
+
+        self.indicator = AyatanaAppIndicator3.Indicator.new(
+            "cloudflared-tray",
+            self.active_icon if self.is_active else self.inactive_icon,
+            AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS,
+        )
+        self.indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
+
+        self.menu = Gtk.Menu()
+
+        self.status_item = Gtk.MenuItem(label="")
+        self.status_item.set_sensitive(False)
+        self.menu.append(self.status_item)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        self.toggle_item = Gtk.MenuItem(label="")
+        self.toggle_item.connect("activate", self.on_toggle)
+        self.menu.append(self.toggle_item)
+
+        self.refresh_item = Gtk.MenuItem(label="Refresh Status")
+        self.refresh_item.connect("activate", lambda *_: self.refresh())
+        self.menu.append(self.refresh_item)
+
+        self.menu.show_all()
+        self.indicator.set_menu(self.menu)
+        self._apply_state(self.is_active)
+        self._watch_systemd()
+        GLib.timeout_add_seconds(10, self._periodic_refresh)
+
+    def _apply_state(self, active: bool) -> None:
+        self.is_active = active
+        if active:
+            self.indicator.set_icon_full(self.active_icon, "Cloudflare Tunnel: Active")
+            self.indicator.set_title("Cloudflare Tunnel (Active)")
+            self.status_item.set_label("Tunnel: Active")
+            self.toggle_item.set_label("Stop Tunnel")
+        else:
+            self.indicator.set_icon_full(
+                self.inactive_icon, "Cloudflare Tunnel: Inactive"
+            )
+            self.indicator.set_title("Cloudflare Tunnel (Inactive)")
+            self.status_item.set_label("Tunnel: Inactive")
+            self.toggle_item.set_label("Start Tunnel")
+        self.toggle_item.set_sensitive(not self.toggling)
+
+    def refresh(self) -> None:
+        self._apply_state(query_active())
+
+    def _periodic_refresh(self) -> bool:
+        self.refresh()
+        return True
+
+    def on_toggle(self, _item: Gtk.MenuItem) -> None:
+        if self.toggling:
+            return
+        self.toggling = True
+        self.toggle_item.set_sensitive(False)
+
+        def worker() -> None:
+            try:
+                subprocess.run([TOGGLE_CMD], check=False)
+            finally:
+                GLib.idle_add(self._finish_toggle)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_toggle(self) -> bool:
+        self.toggling = False
+        self.refresh()
+        return False
+
+    def _watch_systemd(self) -> None:
+        try:
+            bus = dbus.SystemBus()
+            mgr = dbus.Interface(
+                bus.get_object(
+                    "org.freedesktop.systemd1", "/org/freedesktop/systemd1"
+                ),
+                "org.freedesktop.systemd1.Manager",
+            )
+            unit_path = mgr.LoadUnit("cloudflared.service")
+            bus.add_signal_receiver(
+                self._on_unit_props_changed,
+                signal_name="PropertiesChanged",
+                dbus_interface="org.freedesktop.DBus.Properties",
+                bus_name="org.freedesktop.systemd1",
+                path=unit_path,
+            )
+        except Exception:
+            # Fallback 10s polling still keeps state accurate
+            pass
+
+    def _on_unit_props_changed(
+        self, interface: str, changed: dict, _invalidated: list
+    ) -> None:
+        if interface == "org.freedesktop.systemd1.Unit" and "ActiveState" in changed:
+            self._apply_state(str(changed["ActiveState"]) == "active")
+
+
+def main() -> None:
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    CloudflaredTray()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
